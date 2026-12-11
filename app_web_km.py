@@ -1513,9 +1513,7 @@ def render_auditoria_km(tag_logo, tag_logo_sidebar):
 
                                     min_value=0.0,
 
-                                    max_value=3000.0,
-
-                                    value=val_t,
+                                    value=max(0.0, float(val_t)),
 
                                     step=1.0,
 
@@ -1591,9 +1589,7 @@ def render_auditoria_km(tag_logo, tag_logo_sidebar):
 
                         min_value=0.0,
 
-                        max_value=3000.0,
-
-                        value=float(dossie["KM Calculado no Mapa"]),
+                        value=max(0.0, float(dossie["KM Calculado no Mapa"])),
 
                         step=1.0,
 
