@@ -14,6 +14,7 @@ import itertools
 import unicodedata
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -106,14 +107,73 @@ def obter_coordenada_cidade(cidade, uf_padrao="RS"):
     if chave in muns:
         return muns[chave]
 
-    # 2. Tenta correções comuns de grafia (ex: PAULINA -> PAULINIA, ARAUCARA -> ARAUCARIA)
+    # 2. Tenta correções comuns de grafia e abreviações (ex: SJC -> SAO JOSE DOS CAMPOS, SBC -> SAO BERNARDO DO CAMPO)
     apelidos = {
         "PAULINA": "PAULINIA",
         "ARAUCARA": "ARAUCARIA",
         "SANTANA DO LIVRAMENTO": "SANT'ANA DO LIVRAMENTO",
         "ELDORADO DO SUL": "ELDORADO DO SUL",
         "XANGRI-LA": "XANGRI-LA",
-        "XANGRILA": "XANGRI-LA"
+        "XANGRILA": "XANGRI-LA",
+        "SJC": "SAO JOSE DOS CAMPOS",
+        "S J DOS CAMPOS": "SAO JOSE DOS CAMPOS",
+        "S.J. DOS CAMPOS": "SAO JOSE DOS CAMPOS",
+        "S. J. DOS CAMPOS": "SAO JOSE DOS CAMPOS",
+        "SJ DOS CAMPOS": "SAO JOSE DOS CAMPOS",
+        "S.J.CAMPOS": "SAO JOSE DOS CAMPOS",
+        "SJ CAMPOS": "SAO JOSE DOS CAMPOS",
+        "SBC": "SAO BERNARDO DO CAMPO",
+        "S B DO CAMPO": "SAO BERNARDO DO CAMPO",
+        "S.B. DO CAMPO": "SAO BERNARDO DO CAMPO",
+        "S. B. DO CAMPO": "SAO BERNARDO DO CAMPO",
+        "SB DO CAMPO": "SAO BERNARDO DO CAMPO",
+        "S.B.CAMPO": "SAO BERNARDO DO CAMPO",
+        "SAO BERNARDO": "SAO BERNARDO DO CAMPO",
+        "SCS": "SAO CAETANO DO SUL",
+        "S C DO SUL": "SAO CAETANO DO SUL",
+        "S.C. DO SUL": "SAO CAETANO DO SUL",
+        "SAO CAETANO": "SAO CAETANO DO SUL",
+        "STO ANDRE": "SANTO ANDRE",
+        "STO. ANDRE": "SANTO ANDRE",
+        "S. ANDRE": "SANTO ANDRE",
+        "S ANDRE": "SANTO ANDRE",
+        "SP": "SAO PAULO",
+        "S. PAULO": "SAO PAULO",
+        "S PAULO": "SAO PAULO",
+        "S.PAULO": "SAO PAULO",
+        "MOGI": "MOGI DAS CRUZES",
+        "MOGI CRUZES": "MOGI DAS CRUZES",
+        "POA": "PORTO ALEGRE",
+        "P. ALEGRE": "PORTO ALEGRE",
+        "P ALEGRE": "PORTO ALEGRE",
+        "NH": "NOVO HAMBURGO",
+        "N. HAMBURGO": "NOVO HAMBURGO",
+        "N HAMBURGO": "NOVO HAMBURGO",
+        "CAXIAS": "CAXIAS DO SUL",
+        "BENTO": "BENTO GONCALVES",
+        "BH": "BELO HORIZONTE",
+        "RJ": "RIO DE JANEIRO",
+        "BSB": "BRASILIA",
+        "CTBA": "CURITIBA",
+        "CWB": "CURITIBA",
+        "RIBEIRAO": "RIBEIRAO PRETO",
+        "SJRP": "SAO JOSE DO RIO PRETO",
+        "S.J. RIO PRETO": "SAO JOSE DO RIO PRETO",
+        "SAO JOSE RIO PRETO": "SAO JOSE DO RIO PRETO",
+        "EMBU": "EMBU DAS ARTES",
+        "FERRAZ": "FERRAZ DE VASCONCELOS",
+        "ITAQUA": "ITAQUAQUECETUBA",
+        "TABOAO": "TABOAO DA SERRA",
+        "SANTANA PARNAIBA": "SANTANA DE PARNAIBA",
+        "RIB. PIRES": "RIBEIRAO PIRES",
+        "S. VICENTE": "SAO VICENTE",
+        "S VICENTE": "SAO VICENTE",
+        "PRAIA GDE": "PRAIA GRANDE",
+        "S. ROQUE": "SAO ROQUE",
+        "BRAGANCA": "BRAGANCA PAULISTA",
+        "DUQUE CAXIAS": "DUQUE DE CAXIAS",
+        "CAMPO LIMPO": "CAMPO LIMPO PAULISTA",
+        "V. PAULISTA": "VARZEA PAULISTA"
     }
     if cid_norm in apelidos and f"{apelidos[cid_norm]}|{uf_norm}" in muns:
         return muns[f"{apelidos[cid_norm]}|{uf_norm}"]
@@ -391,14 +451,50 @@ def extrair_cidade_do_endereco(end_str, uf_padrao="RS"):
     candidata = partes[-1] if len(partes) > 1 else s
     candidata = re.sub(r'-\s*[A-Z]{2}\b', '', candidata, flags=re.IGNORECASE)
     candidata = re.sub(r'/[A-Z]{2}\b', '', candidata, flags=re.IGNORECASE)
-    candidata = candidata.replace(uf_padrao, "").strip(" -/.,")
+    # Se sobrou "115 - MAUA" ou "SN - RIBEIRAO PRETO", extrai apenas o trecho após o hífen
+    m_num_cid = re.match(r'^\s*(?:\d+|S/?N|KM\s*\d+)\s*[-–]\s*(.+)$', candidata, flags=re.IGNORECASE)
+    if m_num_cid:
+        candidata = m_num_cid.group(1)
+    candidata = re.sub(r'\b' + re.escape(uf_padrao) + r'\b', '', candidata, flags=re.IGNORECASE).strip(" -/.,")
     return candidata.strip()
+
+
+def _geocodificar_arcgis_rua(endereco_str, uf_padrao="RS"):
+    """
+    Geocodifica o endereço exato da rua via ArcGIS World Geocoder (gratuito, sem chave, alta precisão no Brasil).
+    Retorna (lat, lon, score) ou None em caso de falha.
+    """
+    try:
+        q_str = str(endereco_str).strip()
+        if "BRASIL" not in q_str.upper() and "BRAZIL" not in q_str.upper():
+            q_str = f"{q_str}, Brasil"
+        q = urllib.parse.quote(q_str)
+        url = (
+            "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/"
+            f"findAddressCandidates?SingleLine={q}&countryCode=BRA&f=json&maxLocations=1"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "ConsigazAuditoriaKM/3.1"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode())
+            cands = data.get("candidates", [])
+            if cands:
+                score = float(cands[0].get("score", 0))
+                loc = cands[0].get("location", {})
+                lat = float(loc.get("y", 0))
+                lon = float(loc.get("x", 0))
+                # Valida se a coordenada cai dentro do território brasileiro
+                if score >= 70.0 and (-34.5 <= lat <= 6.0) and (-74.5 <= lon <= -34.0):
+                    return (lat, lon, score)
+    except Exception:
+        pass
+    return None
 
 
 def geocodificar_endereco_rua(endereco_str, uf_padrao="RS"):
     """
-    Resolve coordenadas de forma instantânea através da base oficial do IBGE.
-    Evita bloqueios e timeouts de rede no Streamlit Cloud.
+    Resolve coordenadas exatas da RUA usando ArcGIS World Geocoder com validação geográfica
+    e fallback automático para a base oficial do IBGE (centro do município).
+    Usa cache em memória para não repetir consultas.
     """
     if not endereco_str or str(endereco_str).strip() in ["", "-", "None"]:
         return None
@@ -408,24 +504,71 @@ def geocodificar_endereco_rua(endereco_str, uf_padrao="RS"):
         return _GEOCODE_CACHE[chave]
 
     cidade_nome = extrair_cidade_do_endereco(s, uf_padrao)
-    if cidade_nome:
-        coord = obter_coordenada_cidade(cidade_nome, uf_padrao)
-        if coord:
-            _GEOCODE_CACHE[chave] = (coord[0], coord[1])
-            return _GEOCODE_CACHE[chave]
+    coord_ibge = obter_coordenada_cidade(cidade_nome, uf_padrao) if cidade_nome else None
 
-    return None
+    # Só consulta geocodificação de rua se o endereço tiver mais do que apenas o nome da cidade
+    tem_rua = ("," in s) or (len(s) > len(cidade_nome or "") + 6)
+    coord_final = None
+
+    if tem_rua:
+        res_arc = _geocodificar_arcgis_rua(s, uf_padrao)
+        if res_arc:
+            lat, lon, score = res_arc
+            if coord_ibge:
+                dist_centro = haversine_dist((lat, lon), coord_ibge)
+                # Aceita a rua se estiver dentro da região da cidade (<= 65 km) ou se o match for quase perfeito (>= 92)
+                if dist_centro <= 65.0 or score >= 92.0:
+                    coord_final = (lat, lon)
+            else:
+                coord_final = (lat, lon)
+
+    if coord_final is None and coord_ibge is not None:
+        coord_final = (coord_ibge[0], coord_ibge[1])
+
+    _GEOCODE_CACHE[chave] = coord_final
+    return coord_final
+
+
+def pre_geocodificar_enderecos(lista_enderecos, uf_padrao="RS", max_workers=8):
+    """
+    Geocodifica uma lista de endereços em paralelo (8 threads simultâneas)
+    para manter o processamento rápido (~1-2s por dia) com precisão de rua.
+    """
+    pendentes = []
+    vistos = set()
+    for end in lista_enderecos:
+        if not end or str(end).strip() in ["", "-", "None"]:
+            continue
+        s = str(end).strip()
+        chave = f"{s}|{uf_padrao}".upper()
+        if chave not in _GEOCODE_CACHE and chave not in vistos:
+            vistos.add(chave)
+            pendentes.append(s)
+
+    if not pendentes:
+        return
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(pendentes))) as ex:
+        list(ex.map(lambda e: geocodificar_endereco_rua(e, uf_padrao), pendentes))
 
 
 def calcular_km_trechos_por_ruas(trechos_obj, base_endereco, uf_base="RS"):
     """
-    Calcula a quilometragem rodoviária passando pelas ruas e paradas de cada trecho,
-    somando o trajeto sequencial de cada trecho (ex: Trecho 1 + Trecho 2) de forma instantânea.
-    Garante a MAIOR rota possível (Max-TSP sem atalhos).
+    Calcula a quilometragem rodoviária passando pelas RUAS exatas de cada trecho
+    (geocodificadas em paralelo via ArcGIS + fallback IBGE), garantindo a MAIOR rota
+    possível (Max-TSP) com a Base mantida no início e no fim.
     """
     todos_trechos = trechos_obj.get("todos_trechos", [])
     if not todos_trechos:
         return 0.0, []
+
+    # Pré-geocodifica todos os endereços de todos os trechos em paralelo
+    todos_pontos_raw = [base_endereco]
+    for t in todos_trechos:
+        todos_pontos_raw.append(t.get("origem", base_endereco))
+        todos_pontos_raw.extend(t.get("paradas", []))
+        todos_pontos_raw.append(t.get("destino", base_endereco))
+    pre_geocodificar_enderecos(todos_pontos_raw, uf_padrao=uf_base)
 
     soma_total_ruas = 0.0
     detalhes_trechos = []
@@ -436,57 +579,65 @@ def calcular_km_trechos_por_ruas(trechos_obj, base_endereco, uf_base="RS"):
         destino_str = t.get("destino", base_endereco)
         pontos_str = [origem_str] + paradas_t + [destino_str]
 
-        coords_unicas = []
-        qtd_mesma_cidade = 0
-        cidade_anterior = None
+        coords_trecho = []
+        qtd_mesmo_ponto_fallback = 0
+        end_anterior = None
 
         for p_str in pontos_str:
-            cid = extrair_cidade_do_endereco(p_str, uf_base)
-            if not cid:
-                continue
-            coord = obter_coordenada_cidade(cid, uf_base)
+            coord = geocodificar_endereco_rua(p_str, uf_base)
             if not coord:
                 continue
-            if cid == cidade_anterior:
-                qtd_mesma_cidade += 1
+            if coords_trecho and haversine_dist(coords_trecho[-1], coord) < 0.05:
+                # Se eram endereços diferentes que caíram no mesmo centroide IBGE, soma pequeno deslocamento urbano
+                if end_anterior and str(p_str).strip().upper() != str(end_anterior).strip().upper():
+                    qtd_mesmo_ponto_fallback += 1
             else:
-                coords_unicas.append(coord)
-                cidade_anterior = cid
+                coords_trecho.append(coord)
+            end_anterior = p_str
 
-        # Garante que o destino esteja representado
-        dest_cid = extrair_cidade_do_endereco(destino_str, uf_base)
-        dest_coord = obter_coordenada_cidade(dest_cid, uf_base)
-        if dest_coord and (not coords_unicas or coords_unicas[-1] != dest_coord):
-            coords_unicas.append(dest_coord)
+        # Garante que o destino esteja representado no final
+        dest_coord = geocodificar_endereco_rua(destino_str, uf_base)
+        if dest_coord and (not coords_trecho or haversine_dist(coords_trecho[-1], dest_coord) >= 0.05):
+            coords_trecho.append(dest_coord)
 
         km_este_trecho = 0.0
 
-        if len(coords_unicas) == 2:
-            s_coords = ";".join(f"{c[1]:.5f},{c[0]:.5f}" for c in coords_unicas)
+        if len(coords_trecho) == 2:
+            s_coords = ";".join(f"{c[1]:.5f},{c[0]:.5f}" for c in coords_trecho)
             url_route = f"http://router.project-osrm.org/route/v1/driving/{s_coords}?overview=false"
             try:
-                req = urllib.request.Request(url_route, headers={"User-Agent": "ConsigazAuditoriaKM/3.0"})
+                req = urllib.request.Request(url_route, headers={"User-Agent": "ConsigazAuditoriaKM/3.1"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
                     data = json.loads(resp.read().decode())
                     if data.get("routes"):
                         km_este_trecho = data["routes"][0]["distance"] / 1000.0
             except Exception:
                 pass
-        elif len(coords_unicas) > 2:
-            is_circuito = (coords_unicas[0] == coords_unicas[-1])
-            mat_trecho = obter_matriz_distancias_osrm(coords_unicas)
+        elif len(coords_trecho) > 2:
+            is_circuito = haversine_dist(coords_trecho[0], coords_trecho[-1]) < 0.1
             if is_circuito:
-                ordem_max, d_est = encontrar_maior_circuito(mat_trecho)
-                ordem_indices = [0] + ordem_max + [0]
+                # Remove a duplicata da Base no final antes de montar a matriz Max-TSP
+                coords_base_unica = coords_trecho[:-1]
+                if len(coords_base_unica) == 2:
+                    ordem_indices = [0, 1, 0]
+                    d_est = haversine_dist(coords_base_unica[0], coords_base_unica[1]) * 2.0 * 1.28
+                    coords_ref = coords_base_unica
+                else:
+                    mat_trecho = obter_matriz_distancias_osrm(coords_base_unica)
+                    ordem_max, d_est = encontrar_maior_circuito(mat_trecho)
+                    ordem_indices = [0] + ordem_max + [0]
+                    coords_ref = coords_base_unica
             else:
-                ordem_max, d_est = encontrar_maior_caminho(mat_trecho, start_idx=0, end_idx=len(coords_unicas)-1)
-                ordem_indices = [0] + ordem_max + [len(coords_unicas)-1]
+                mat_trecho = obter_matriz_distancias_osrm(coords_trecho)
+                ordem_max, d_est = encontrar_maior_caminho(mat_trecho, start_idx=0, end_idx=len(coords_trecho) - 1)
+                ordem_indices = [0] + ordem_max + [len(coords_trecho) - 1]
+                coords_ref = coords_trecho
 
-            coords_max = [coords_unicas[i] for i in ordem_indices]
+            coords_max = [coords_ref[i] for i in ordem_indices]
             s_coords = ";".join(f"{c[1]:.5f},{c[0]:.5f}" for c in coords_max)
             url_route = f"http://router.project-osrm.org/route/v1/driving/{s_coords}?overview=false"
             try:
-                req = urllib.request.Request(url_route, headers={"User-Agent": "ConsigazAuditoriaKM/3.0"})
+                req = urllib.request.Request(url_route, headers={"User-Agent": "ConsigazAuditoriaKM/3.1"})
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     data = json.loads(resp.read().decode())
                     if data.get("routes"):
@@ -497,12 +648,12 @@ def calcular_km_trechos_por_ruas(trechos_obj, base_endereco, uf_base="RS"):
                 km_este_trecho = d_est
 
         # Fallback geodésico se OSRM estiver indisponível
-        if km_este_trecho <= 0.0 and len(coords_unicas) >= 2:
-            dist_reta = sum(haversine_dist(coords_unicas[i], coords_unicas[i+1]) for i in range(len(coords_unicas)-1))
+        if km_este_trecho <= 0.0 and len(coords_trecho) >= 2:
+            dist_reta = sum(haversine_dist(coords_trecho[i], coords_trecho[i+1]) for i in range(len(coords_trecho)-1))
             km_este_trecho = dist_reta * 1.28
 
-        # Deslocamento urbano interno entre as ruas da mesma cidade
-        km_urbano = qtd_mesma_cidade * 4.0
+        # Só adiciona estimativa urbana para pontos distintos que caíram no mesmo centroide IBGE
+        km_urbano = qtd_mesmo_ponto_fallback * 3.5
         km_final_trecho = round(km_este_trecho + km_urbano, 1)
 
         t["km_calculado_ruas"] = km_final_trecho
